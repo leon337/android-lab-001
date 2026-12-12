@@ -28,7 +28,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "br.com.laboratorio.android"
+        applicationId = "br.com.laboratorio.geminilive"
         minSdk = 26
         targetSdk = 35
         versionCode = appVersionCode
@@ -69,6 +69,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.4")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     androidTestImplementation(platform("androidx.compose:compose-bom:2025.10.00"))

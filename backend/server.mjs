@@ -1,10 +1,15 @@
 import http from 'node:http';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {createHmac, randomUUID, timingSafeEqual} from 'node:crypto';
+import {ProactiveStore} from './proactive-store.mjs';
+import {triageEvent} from './proactive-triage.mjs';
+import {pollWhatsAppOnce, sendWhatsAppReply} from './watchers/whatsapp-watcher.mjs';
 
 const MODEL = 'gemini-3.8-live-extended-thinking';
 const GOOGLE_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/auth_tokens';
 const DEVICE_TOKEN_TTL_SECONDS = 365 * 24 * 60 * 60;
-const MAX_BODY_BYTES = 2048;
+const MAX_BODY_BYTES = 16384;
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function equalSafe(a, b) {
@@ -67,14 +72,14 @@ function verifyDeviceCredential(token, env, now) {
   return payload;
 }
 
-async function readJson(req) {
+async function readJson(req, limitBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     let raw = '';
     let tooLarge = false;
     req.on('data', chunk => {
       if (tooLarge) return;
       raw += chunk.toString('utf8');
-      if (Buffer.byteLength(raw, 'utf8') > MAX_BODY_BYTES) {
+      if (Buffer.byteLength(raw, 'utf8') > limitBytes) {
         tooLarge = true;
         raw = '';
       }
@@ -110,9 +115,69 @@ function credentialResponse(issued) {
   };
 }
 
-export function makeServer({env = process.env, fetcher = fetch, clock = Date.now} = {}) {
+export function makeServer({
+  env = process.env,
+  fetcher = fetch,
+  clock = Date.now,
+  store = null,
+  actionExecutor = null
+} = {}) {
   const requests = new Map();
-  return http.createServer(async (req, res) => {
+  const sseClients = new Set();
+  const proactiveStore = store || new ProactiveStore(env.PROACTIVE_DB_PATH || ':memory:');
+
+  const broadcastEvent = (type, payload) => {
+    const frame = `event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of sseClients) {
+      try { res.write(frame); } catch { sseClients.delete(res); }
+    }
+  };
+
+  const defaultExecutor = async (event, replyText) => {
+    if (event.actionType === 'WHATSAPP_REPLY' && replyText) {
+      if (String(env.PROACTIVE_ALLOW_EXECUTION || '').toLowerCase() !== 'true') {
+        return {
+          status: 'APPROVED_DRY_RUN',
+          detail: 'Execução automática desativada (defina PROACTIVE_ALLOW_EXECUTION=true para enviar direto no WhatsApp).'
+        };
+      }
+      const chatName = event.actionPayload?.chatName || event.contactName;
+      const result = await sendWhatsAppReply({
+        chatName,
+        text: replyText,
+        cdpUrl: env.WA_CDP_URL || 'http://127.0.0.1:19222'
+      });
+      return {status: 'EXECUTED', detail: `Enviado no WhatsApp para ${result.header || chatName}`};
+    }
+    return {status: 'NOT_APPLICABLE', detail: null};
+  };
+
+  const executeAction = actionExecutor || defaultExecutor;
+
+  const server = http.createServer(async (req, res) => {
+    const parsedUrl = new URL(req.url || '/', 'http://localhost');
+    const pathname = parsedUrl.pathname;
+    const now = clock();
+
+    if (req.method === 'GET' && pathname === '/proactive/stream') {
+      const device = verifyDeviceCredential(bearer(req), env, now);
+      if (!device) {
+        res.statusCode = 401;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        return res.end(JSON.stringify({error: 'Acesso não autorizado'}));
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'Connection': 'keep-alive',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      res.write(`event: connected\ndata: ${JSON.stringify({deviceId: device.sub, ts: now})}\n\n`);
+      sseClients.add(res);
+      req.on('close', () => sseClients.delete(res));
+      return;
+    }
+
     res.setHeader('Cache-Control', 'no-store, max-age=0');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -121,19 +186,22 @@ export function makeServer({env = process.env, fetcher = fetch, clock = Date.now
       res.statusCode = status;
       res.end(JSON.stringify(body));
     };
-    const now = clock();
 
-    if (req.method === 'GET' && req.url === '/health') {
-      return reply(200, {status: 'ok', service: 'android-lab-live-broker'});
+    if (req.method === 'GET' && pathname === '/health') {
+      return reply(200, {
+        status: 'ok',
+        service: 'android-lab-live-broker',
+        proactiveEnabled: true
+      });
     }
 
-    if (req.method === 'POST' && req.url === '/auth/enroll') {
+    if (req.method === 'POST' && pathname === '/auth/enroll') {
       const expected = (env.LAB_PAIRING_CODE || '').trim();
       if (!equalSafe(bearer(req), expected)) {
         return reply(401, {error: 'Acesso não autorizado'});
       }
       let body;
-      try { body = await readJson(req); }
+      try { body = await readJson(req, 2048); }
       catch (error) {
         return reply(error.message === 'BODY_TOO_LARGE' ? 413 : 400, {error: 'Corpo JSON inválido'});
       }
@@ -148,13 +216,132 @@ export function makeServer({env = process.env, fetcher = fetch, clock = Date.now
       }
     }
 
-    if (req.method === 'POST' && req.url === '/auth/refresh') {
+    if (req.method === 'POST' && pathname === '/auth/refresh') {
       const current = verifyDeviceCredential(bearer(req), env, now);
       if (!current) return reply(401, {error: 'Credencial de dispositivo inválida ou expirada'});
       return reply(200, credentialResponse(issueDeviceCredential(current.sub, env, now)));
     }
 
-    if (req.method !== 'POST' || req.url !== '/live/token') {
+    if (req.method === 'GET' && pathname === '/proactive/events') {
+      const device = verifyDeviceCredential(bearer(req), env, now);
+      if (!device) return reply(401, {error: 'Acesso não autorizado'});
+      try {
+        const status = parsedUrl.searchParams.get('status') || 'PENDING';
+        const urgency = parsedUrl.searchParams.get('urgency') || null;
+        const sinceMs = Number(parsedUrl.searchParams.get('since') || 0);
+        const limit = Number(parsedUrl.searchParams.get('limit') || 50);
+        const events = proactiveStore.listEvents({status, urgency, sinceMs, limit}, now);
+        return reply(200, {events, serverTimeMs: now});
+      } catch {
+        return reply(400, {error: 'Parâmetros de filtro inválidos'});
+      }
+    }
+
+    if (req.method === 'GET' && pathname === '/proactive/summary') {
+      const device = verifyDeviceCredential(bearer(req), env, now);
+      if (!device) return reply(401, {error: 'Acesso não autorizado'});
+      return reply(200, proactiveStore.getBriefingSummary(now));
+    }
+
+    if (req.method === 'POST' && pathname === '/proactive/events') {
+      const supplied = bearer(req);
+      const device = verifyDeviceCredential(supplied, env, now);
+      const ingestKey = (env.PROACTIVE_INGEST_KEY || '').trim();
+      const ingestOk = ingestKey.length >= 16 && equalSafe(supplied, ingestKey);
+      if (!device && !ingestOk) {
+        return reply(401, {error: 'Acesso não autorizado'});
+      }
+      let body;
+      try { body = await readJson(req); }
+      catch (error) {
+        return reply(error.message === 'BODY_TOO_LARGE' ? 413 : 400, {error: 'Corpo JSON inválido'});
+      }
+      try {
+        let payload = body;
+        if (!body.title && body.rawText) {
+          const triaged = await triageEvent({
+            source: body.source || 'whatsapp',
+            contactName: body.contactName || '',
+            text: body.rawText,
+            isGroup: Boolean(body.isGroup)
+          }, {env, fetcher});
+          payload = {
+            ...body,
+            urgency: body.urgency || triaged.urgency,
+            title: triaged.title,
+            summary: triaged.summary,
+            suggestedReply: body.suggestedReply ?? triaged.suggestedReply,
+            actionType: body.actionType || triaged.actionType,
+            targetAgent: body.targetAgent || triaged.targetAgent,
+            delegationBrief: body.delegationBrief || triaged.delegationBrief
+          };
+        }
+        const out = proactiveStore.createEvent(payload, now);
+        if (out.created) {
+          broadcastEvent('proactive_event', out.event);
+        }
+        return reply(out.created ? 201 : 200, out);
+      } catch (error) {
+        return reply(400, {error: error.message || 'Evento inválido'});
+      }
+    }
+
+    const decisionMatch = req.method === 'POST'
+      ? pathname.match(/^\/proactive\/events\/([0-9a-f-]+)\/decision$/i)
+      : null;
+    if (decisionMatch) {
+      const device = verifyDeviceCredential(bearer(req), env, now);
+      if (!device) return reply(401, {error: 'Acesso não autorizado'});
+      const eventId = decisionMatch[1];
+      let body;
+      try { body = await readJson(req); }
+      catch (error) {
+        return reply(error.message === 'BODY_TOO_LARGE' ? 413 : 400, {error: 'Corpo JSON inválido'});
+      }
+      const decision = String(body.decision || '').toUpperCase();
+      if (!['APPROVE', 'DELEGATE', 'SNOOZE', 'DISMISS'].includes(decision)) {
+        return reply(400, {error: 'Decisão inválida (use APPROVE, DELEGATE, SNOOZE ou DISMISS)'});
+      }
+      const existing = proactiveStore.getEvent(eventId, now);
+      if (!existing) {
+        return reply(404, {error: 'Evento não encontrado'});
+      }
+
+      let executionStatus = 'NOT_APPLICABLE';
+      let executionDetail = null;
+      const finalReply = body.editedReply !== undefined ? body.editedReply : existing.suggestedReply;
+
+      if (decision === 'APPROVE') {
+        try {
+          const execRes = await executeAction(existing, finalReply);
+          executionStatus = execRes?.status || 'NOT_APPLICABLE';
+          executionDetail = execRes?.detail || null;
+        } catch (err) {
+          executionStatus = 'FAILED';
+          executionDetail = err?.message || 'Falha ao executar ação aprovada';
+        }
+      } else if (decision === 'DELEGATE') {
+        const delegatedTo = String(body.targetAgent || existing.targetAgent || 'ORQUESTRADOR').toUpperCase();
+        executionStatus = 'DELEGATED_QUEUED';
+        executionDetail = `Missão encaminhada para o agente especialista ${delegatedTo}`;
+      }
+
+      const recorded = proactiveStore.recordDecision({
+        eventId,
+        deviceId: device.sub,
+        decision,
+        editedReply: body.editedReply,
+        targetAgent: body.targetAgent,
+        delegationBrief: body.delegationBrief,
+        snoozeMinutes: body.snoozeMinutes,
+        executionStatus,
+        executionDetail
+      }, now);
+      broadcastEvent('proactive_decision', recorded);
+      return reply(200, recorded);
+    }
+
+    if (req.method !== 'POST' || pathname !== '/live/token') {
       return reply(404, {error: 'Rota inexistente'});
     }
 
@@ -218,9 +405,44 @@ export function makeServer({env = process.env, fetcher = fetch, clock = Date.now
       return reply(502, {error: 'Serviço de token indisponível'});
     }
   });
+
+  server.proactiveStore = proactiveStore;
+  server.broadcastEvent = broadcastEvent;
+  return server;
 }
 
-if (process.argv[1] && import.meta.url === new URL('file://' + process.argv[1]).href) {
+const isEntrypoint = process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isEntrypoint) {
+  const dbPath = process.env.PROACTIVE_DB_PATH ||
+    path.join(path.dirname(fileURLToPath(import.meta.url)), '.data', 'proactive.db');
+  const store = new ProactiveStore(dbPath);
+  const server = makeServer({env: process.env, store});
   const port = Number(process.env.PORT || 10000);
-  makeServer().listen(port, '0.0.0.0', () => console.log('Listening on ' + port));
+  const host = process.env.HOST || '0.0.0.0';
+
+  server.listen(port, host, () => {
+    console.log(`Listening on ${host}:${port} (db: ${dbPath})`);
+  });
+
+  if (String(process.env.PROACTIVE_WATCH_WHATSAPP || '').toLowerCase() === 'true') {
+    const intervalMs = Math.max(15000, Number(process.env.WA_POLL_INTERVAL_MS || 60000));
+    const tick = async () => {
+      try {
+        const res = await pollWhatsAppOnce({
+          store,
+          env: process.env,
+          onNewEvent: ev => server.broadcastEvent('proactive_event', ev)
+        });
+        if (res.created > 0) {
+          console.log(`[wa-watcher] ${res.created} novo(s) evento(s) ingerido(s)`);
+        }
+      } catch (err) {
+        console.error('[wa-watcher] erro no ciclo:', err?.message || err);
+      }
+    };
+    setTimeout(tick, 3000);
+    setInterval(tick, intervalMs);
+  }
 }

@@ -74,6 +74,11 @@ import br.com.laboratorio.android.live.Phase
 import br.com.laboratorio.android.personality.BehaviorCatalog
 import br.com.laboratorio.android.personality.BehaviorOption
 import br.com.laboratorio.android.personality.PersonalityCatalog
+import br.com.laboratorio.android.proactive.ProactiveConfig
+import br.com.laboratorio.android.proactive.ProactiveEvent
+import br.com.laboratorio.android.proactive.ProactiveNotifier
+import br.com.laboratorio.android.proactive.ProactiveViewModel
+import br.com.laboratorio.android.proactive.RadarScreen
 import br.com.laboratorio.android.update.AppUpdateViewModel
 import br.com.laboratorio.android.update.AppUpdatesScreen
 import java.io.File
@@ -81,11 +86,16 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     private lateinit var viewModel: LiveViewModel
     private lateinit var updateViewModel: AppUpdateViewModel
+    private lateinit var proactiveViewModel: ProactiveViewModel
+    private var pendingRadarEventId by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         viewModel = ViewModelProvider(this)[LiveViewModel::class.java]
         updateViewModel = ViewModelProvider(this)[AppUpdateViewModel::class.java]
+        proactiveViewModel = ViewModelProvider(this)[ProactiveViewModel::class.java]
+        ProactiveNotifier.ensureChannel(this)
+        handleDeepLink(intent)
 
         setContent {
             MaterialTheme(
@@ -97,7 +107,30 @@ class MainActivity : ComponentActivity() {
                     error = Color(0xFFFF8A80),
                 ),
             ) {
-                GeminiLiveApp(viewModel, updateViewModel, ::installDownloadedApk)
+                GeminiLiveApp(
+                    viewModel = viewModel,
+                    updateViewModel = updateViewModel,
+                    proactiveViewModel = proactiveViewModel,
+                    deepLinkRadarEventId = pendingRadarEventId,
+                    onConsumeDeepLink = { pendingRadarEventId = null },
+                    onInstallApk = ::installDownloadedApk,
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLink(intent)
+    }
+
+    private fun handleDeepLink(intent: Intent?) {
+        val eventId = intent?.getStringExtra(ProactiveNotifier.EXTRA_RADAR_EVENT_ID)
+        if (!eventId.isNullOrBlank()) {
+            pendingRadarEventId = eventId
+            if (::proactiveViewModel.isInitialized) {
+                proactiveViewModel.highlightEvent(eventId)
             }
         }
     }
@@ -137,13 +170,29 @@ class MainActivity : ComponentActivity() {
 private fun GeminiLiveApp(
     viewModel: LiveViewModel,
     updateViewModel: AppUpdateViewModel,
+    proactiveViewModel: ProactiveViewModel,
+    deepLinkRadarEventId: String?,
+    onConsumeDeepLink: () -> Unit,
     onInstallApk: (File) -> Unit,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val proactiveUi by proactiveViewModel.ui.collectAsStateWithLifecycle()
     var showSettings by rememberSaveable {
         mutableStateOf(settings.apiKey.isBlank())
     }
     var showUpdates by rememberSaveable { mutableStateOf(false) }
+    var showRadar by rememberSaveable { mutableStateOf(false) }
+    var pendingLiveMission by remember { mutableStateOf<ProactiveEvent?>(null) }
+
+    LaunchedEffect(deepLinkRadarEventId) {
+        if (!deepLinkRadarEventId.isNullOrBlank()) {
+            showUpdates = false
+            showSettings = false
+            showRadar = true
+            proactiveViewModel.highlightEvent(deepLinkRadarEventId)
+            onConsumeDeepLink()
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -158,17 +207,40 @@ private fun GeminiLiveApp(
                 )
                 showSettings -> SettingsScreen(
                     initial = settings,
+                    initialRadar = proactiveUi.config,
+                    radarPairing = proactiveUi.pairing,
+                    radarStatus = proactiveUi.statusMessage,
+                    radarError = proactiveUi.error,
                     canCancel = settings.apiKey.isNotBlank(),
                     onSave = {
                         viewModel.saveSettings(it)
                         showSettings = false
                     },
+                    onSaveRadar = { url, code, enabled ->
+                        proactiveViewModel.saveConfigAndPair(url, code, enabled)
+                    },
                     onCancel = { showSettings = false },
                     onClearApiKey = { viewModel.clearApiKey() },
                     onOpenUpdates = { showUpdates = true },
                 )
+                showRadar -> RadarScreen(
+                    viewModel = proactiveViewModel,
+                    onSpeakInLive = { event ->
+                        pendingLiveMission = event
+                        showRadar = false
+                    },
+                    onOpenSettings = {
+                        showRadar = false
+                        showSettings = true
+                    },
+                    onBackToLive = { showRadar = false },
+                )
                 else -> ChatScreen(
                     viewModel = viewModel,
+                    pendingRadarCount = proactiveUi.pendingCount,
+                    pendingLiveMission = pendingLiveMission,
+                    onConsumeLiveMission = { pendingLiveMission = null },
+                    onOpenRadar = { showRadar = true },
                     onOpenSettings = { showSettings = true },
                 )
             }
@@ -179,12 +251,18 @@ private fun GeminiLiveApp(
 @Composable
 private fun SettingsScreen(
     initial: LiveSettings,
+    initialRadar: ProactiveConfig,
+    radarPairing: Boolean,
+    radarStatus: String?,
+    radarError: String?,
     canCancel: Boolean,
     onSave: (LiveSettings) -> Unit,
+    onSaveRadar: (String, String, Boolean) -> Unit,
     onCancel: () -> Unit,
     onClearApiKey: () -> Unit,
     onOpenUpdates: () -> Unit,
 ) {
+    val context = LocalContext.current
     var apiKey by remember(initial.apiKey) { mutableStateOf(initial.apiKey) }
     var showKey by remember { mutableStateOf(false) }
     var model by remember(initial.model) { mutableStateOf(initial.model) }
@@ -198,6 +276,13 @@ private fun SettingsScreen(
     var initiative by remember(initial.initiative) { mutableStateOf(initial.initiative) }
     var approach by remember(initial.approach) { mutableStateOf(initial.approach) }
     var voiceMenu by remember { mutableStateOf(false) }
+
+    var radarUrl by remember(initialRadar.baseUrl) { mutableStateOf(initialRadar.baseUrl) }
+    var radarPairingCode by remember(initialRadar.pairingCode) { mutableStateOf(initialRadar.pairingCode) }
+    var radarEnabled by remember(initialRadar.enabled) { mutableStateOf(initialRadar.enabled) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* Permissão tratada pelo sistema; o Radar continua funcionando em tela */ }
 
     Column(
         Modifier
@@ -386,6 +471,77 @@ private fun SettingsScreen(
             placeholder = { Text("Adicione regras específicas para este assistente.") },
         )
 
+        HorizontalDivider()
+
+        Text("Radar Proativo MCF (Multiagente)", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Conecta o celular ao seu servidor MCF na rede Tailscale para alertas urgentes em segundo plano e delegação para agentes especialistas.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Ativar monitoramento em segundo plano")
+                Text(
+                    "Verifica pendências urgentes a cada 15 min via WorkManager.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = radarEnabled,
+                onCheckedChange = { checked ->
+                    radarEnabled = checked
+                    if (checked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS,
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                },
+            )
+        }
+        OutlinedTextField(
+            value = radarUrl,
+            onValueChange = { radarUrl = it.trim() },
+            modifier = Modifier.fillMaxWidth().testTag("radar-url-input"),
+            singleLine = true,
+            label = { Text("URL do servidor MCF (Tailscale)") },
+            placeholder = { Text(ProactiveConfig.DEFAULT_BACKEND_URL) },
+        )
+        OutlinedTextField(
+            value = radarPairingCode,
+            onValueChange = { radarPairingCode = it.trim() },
+            modifier = Modifier.fillMaxWidth().testTag("radar-pairing-input"),
+            singleLine = true,
+            label = { Text("Código de pareamento (LAB_PAIRING_CODE)") },
+            visualTransformation = PasswordVisualTransformation(),
+        )
+        OutlinedButton(
+            onClick = { onSaveRadar(radarUrl, radarPairingCode, radarEnabled) },
+            enabled = !radarPairing,
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("radar-pair-button"),
+        ) {
+            Text(
+                when {
+                    radarPairing -> "Pareando com servidor MCF…"
+                    initialRadar.isPaired -> "Atualizar e re-parear Radar MCF"
+                    else -> "Conectar e parear Radar MCF"
+                },
+            )
+        }
+        radarStatus?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+        }
+        radarError?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+
+        HorizontalDivider()
+
         OutlinedButton(
             onClick = onOpenUpdates,
             modifier = Modifier.fillMaxWidth().height(48.dp).testTag("open-updates"),
@@ -479,6 +635,10 @@ private fun BehaviorDropdown(
 @Composable
 private fun ChatScreen(
     viewModel: LiveViewModel,
+    pendingRadarCount: Int,
+    pendingLiveMission: ProactiveEvent?,
+    onConsumeLiveMission: () -> Unit,
+    onOpenRadar: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val ui by viewModel.ui.collectAsStateWithLifecycle()
@@ -486,6 +646,7 @@ private fun ChatScreen(
     val context = LocalContext.current
     val view = LocalView.current
     val active = ui.phase == Phase.LIVE || ui.phase == Phase.CONNECTING
+    var queuedMission by remember { mutableStateOf<ProactiveEvent?>(null) }
 
     DisposableEffect(active) {
         view.keepScreenOn = active
@@ -496,24 +657,50 @@ private fun ChatScreen(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            viewModel.start()
+            val mission = queuedMission
+            queuedMission = null
+            if (mission != null) {
+                viewModel.startWithMissionContext(
+                    missionTitle = "[${mission.targetAgent.label}] ${mission.title}",
+                    missionPrompt = mission.buildLiveVoiceContext(),
+                )
+            } else {
+                viewModel.start()
+            }
         } else {
+            queuedMission = null
             viewModel.reportError(
                 "Sem permissão de microfone. Libere o acesso em Configurações do Android > Apps > Gemini Live > Permissões.",
             )
         }
     }
 
-    fun startConversation() {
+    fun startConversation(mission: ProactiveEvent? = null) {
         val granted = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
 
         if (granted) {
-            viewModel.start()
+            if (mission != null) {
+                viewModel.startWithMissionContext(
+                    missionTitle = "[${mission.targetAgent.label}] ${mission.title}",
+                    missionPrompt = mission.buildLiveVoiceContext(),
+                )
+            } else {
+                viewModel.start()
+            }
         } else {
+            queuedMission = mission
             permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    LaunchedEffect(pendingLiveMission) {
+        if (pendingLiveMission != null) {
+            val mission = pendingLiveMission
+            onConsumeLiveMission()
+            startConversation(mission)
         }
     }
 
@@ -538,11 +725,27 @@ private fun ChatScreen(
                 )
             }
             TextButton(
+                onClick = onOpenRadar,
+                enabled = !active,
+                modifier = Modifier.testTag("open-radar"),
+            ) {
+                Text(if (pendingRadarCount > 0) "Radar ($pendingRadarCount)" else "Radar")
+            }
+            TextButton(
                 onClick = onOpenSettings,
                 enabled = !active,
             ) {
                 Text("Configurações")
             }
+        }
+
+        ui.activeMissionTitle?.let { missionTitle ->
+            Text(
+                "Missão ativa: $missionTitle",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.padding(top = 4.dp),
+            )
         }
 
         Spacer(Modifier.height(8.dp))

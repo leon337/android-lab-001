@@ -23,6 +23,7 @@ data class UiState(
     val muted: Boolean = false,
     val error: String? = null,
     val notice: String? = null,
+    val activeMissionTitle: String? = null,
 )
 
 class LiveViewModel(app: Application) : AndroidViewModel(app), GeminiLiveClient.Listener {
@@ -86,6 +87,17 @@ class LiveViewModel(app: Application) : AndroidViewModel(app), GeminiLiveClient.
     }
 
     fun start() {
+        startInternal(overridePrompt = null, missionTitle = null)
+    }
+
+    fun startWithMissionContext(missionTitle: String, missionPrompt: String) {
+        if (_ui.value.phase == Phase.LIVE || _ui.value.phase == Phase.CONNECTING) {
+            client.stop()
+        }
+        startInternal(overridePrompt = missionPrompt, missionTitle = missionTitle)
+    }
+
+    private fun startInternal(overridePrompt: String?, missionTitle: String?) {
         val selected = _settings.value
         if (selected.apiKey.isBlank()) {
             reportError("Configure a chave API do Gemini nas Configurações.")
@@ -93,11 +105,25 @@ class LiveViewModel(app: Application) : AndroidViewModel(app), GeminiLiveClient.
         }
         if (_ui.value.phase == Phase.LIVE || _ui.value.phase == Phase.CONNECTING) return
 
+        val effectiveSettings = if (overridePrompt.isNullOrBlank()) {
+            selected
+        } else {
+            val combined = listOf(selected.systemPrompt.trim(), overridePrompt.trim())
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+            selected.copy(systemPrompt = combined)
+        }
+
         _ui.value = UiState(
             phase = Phase.CONNECTING,
-            status = "Preparando conexão segura…",
+            status = if (missionTitle != null) {
+                "Conectando Live com missão: $missionTitle…"
+            } else {
+                "Preparando conexão segura…"
+            },
+            activeMissionTitle = missionTitle,
         )
-        client.start(selected)
+        client.start(effectiveSettings)
     }
 
     fun stop() {
@@ -108,6 +134,7 @@ class LiveViewModel(app: Application) : AndroidViewModel(app), GeminiLiveClient.
                 status = "Desconectado",
                 muted = false,
                 notice = null,
+                activeMissionTitle = null,
             )
         }
     }
